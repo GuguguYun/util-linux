@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+TS_TOPDIR="${0%/*}/../.."
+TS_DESC="umount-recursive-lazy"
+
+. "$TS_TOPDIR"/functions.sh
+ts_init "$*"
+
+ts_skip_nonroot
+ts_skip_docker
+ts_check_test_command "$TS_CMD_UNSHARE"
+ts_check_test_command "$TS_CMD_MOUNT"
+ts_check_test_command "$TS_CMD_UMOUNT"
+
+"$TS_CMD_UNSHARE" --mount --propagation private true &> /dev/null || \
+	ts_skip "cannot create mount namespaces"
+
+WORKDIR=$(mktemp -d "$TS_OUTDIR/${TS_TESTNAME}.XXXXXX") || ts_die "cannot create test directory"
+WORKDIR=$(readlink -f "$WORKDIR")
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# umount --recursive does not touch the target paths with --lazy, --force and
+# --no-canonicalize. Check that the umount order is the same as without these
+# options (see umount-recursive-order), and that a mount umounted by
+# propagation in the meantime is skipped without an error.
+#
+# In the "propagation" tree, B over-mounts its peer A, so X mounted on B is
+# propagated to A as X'. B is umounted before the other children of A, and
+# umount of X (child of B) umounts X' (child of A) by propagation.
+"$TS_CMD_UNSHARE" --mount --propagation private bash -s -- \
+	"$WORKDIR/mnt" "$TS_CMD_MOUNT" "$TS_CMD_UMOUNT" \
+	> "$WORKDIR/out" 2>&1 <<'INNER'
+set -e
+mnt=$1
+mount=$2
+umount=$3
+
+order_tree() {
+	mkdir "$mnt"
+	"$mount" -n -t tmpfs R "$mnt"
+	mkdir "$mnt/a"
+	"$mount" -n -t tmpfs a "$mnt/a"
+	mkdir "$mnt/a/x"
+	"$mount" -n -t tmpfs x "$mnt/a/x"
+	"$mount" -n -t tmpfs a2 "$mnt/a"
+	mkdir "$mnt/a/y"
+	"$mount" -n -t tmpfs y "$mnt/a/y"
+	"$mount" -n -t tmpfs R2 "$mnt"
+	mkdir "$mnt/b"
+	"$mount" -n -t tmpfs b "$mnt/b"
+}
+
+propagation_tree() {
+	mkdir "$mnt"
+	"$mount" -n -t tmpfs R "$mnt"
+	mkdir "$mnt/a"
+	"$mount" -n -t tmpfs A "$mnt/a"
+	"$mount" -n --make-shared "$mnt/a"
+	"$mount" -n --bind "$mnt/a" "$mnt/a"
+	mkdir "$mnt/a/x"
+	"$mount" -n -t tmpfs X "$mnt/a/x"
+}
+
+check() {
+	echo "== $*"
+	"$1"
+	shift
+	"$umount" --recursive --verbose "$@" "$mnt"
+	awk -v m="$mnt" '$5 == m || index($5, m "/") == 1 { print "still mounted: " $5 }' \
+		/proc/self/mountinfo
+	rmdir "$mnt"
+}
+
+check order_tree --lazy
+check order_tree --force
+check propagation_tree
+check propagation_tree --lazy
+check propagation_tree --no-canonicalize
+INNER
+rc=$?
+
+# the source is printed only if umount looks up the mount (mountinfo or
+# statmount), not if it checks the mount ID of the target path
+sed -e "s|$WORKDIR/mnt|MNT|g" -e 's| (.*) unmounted$| unmounted|' \
+	"$WORKDIR/out" >> "$TS_OUTPUT"
+[ $rc -eq 0 ] || ts_die "umount --recursive failed"
+
+ts_finalize
