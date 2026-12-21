@@ -320,6 +320,89 @@ static int lookup_umount_fs_by_statfs(struct libmnt_context *cxt, const char *tg
 	return 1; /* not found */
 }
 
+/* copies the found @fs to the context */
+static int apply_umount_fs(struct libmnt_context *cxt, struct libmnt_fs *fs)
+{
+	if (fs != cxt->fs) {
+		mnt_fs_set_source(cxt->fs, NULL);
+		mnt_fs_set_target(cxt->fs, NULL);
+
+		if (!mnt_copy_fs(cxt->fs, fs)) {
+			DBG_OBJ(CXT, cxt, ul_debug("  failed to copy FS"));
+			return -errno;
+		}
+		DBG_OBJ(CXT, cxt, ul_debug("  FS applied"));
+	}
+
+	cxt->flags |= MNT_FL_TAB_APPLIED;
+	return 0;
+}
+
+/* returns: 1 not found; <0 on error; 0 success */
+static int lookup_umount_fs_by_statmount(struct libmnt_context *cxt, const char *tgt)
+{
+	struct libmnt_table *tb = NULL;
+	struct libmnt_fs *fs = NULL;
+	uint64_t uniq_id;
+	int rc = 1;
+
+	assert(cxt);
+	assert(cxt->fs);
+
+	/*
+	 * The caller knows the unique ID of the mount node (e.g. umount
+	 * --recursive), so ask the kernel about this one node by statmount()
+	 * rather than read and parse whole mountinfo. The target path is not
+	 * touched, so this is usable for --lazy/--force umounts too.
+	 */
+	uniq_id = cxt->fs->uniq_id;
+	if (!uniq_id
+	    || cxt->noautofs		/* filters mountinfo */
+	    || cxt->vfs			/* mountinfo is not read from kernel */
+	    || mnt_context_is_restricted(cxt)
+	    || mnt_context_within_helper(cxt)
+	    || mnt_context_is_loopdel(cxt)
+	    || mnt_context_is_rdonly_umount(cxt))
+		return 1; /* not found */
+
+	DBG_OBJ(CXT, cxt, ul_debug(" lookup by statmount [uniq-ID=%" PRIu64 "]", uniq_id));
+
+	fs = mnt_new_fs();
+	tb = mnt_new_table();
+	if (!fs || !tb) {
+		rc = -ENOMEM;
+		goto done;
+	}
+	mnt_fs_set_uniq_id(fs, uniq_id);
+
+	/* The node has to be still mounted on @tgt. Older kernels don't
+	 * return the source and the FS subtype, and the mountinfo parser
+	 * converts /dev/root to the real device, use mountinfo then. */
+	if (mnt_fs_fetch_statmount(fs, 0) != 0
+	    || !fs->source || !fs->fstype
+	    || strcmp(fs->source, "/dev/root") == 0
+	    || !mnt_fs_streq_target(fs, tgt))
+		goto done;
+	mnt_fs_mark_attached(fs);
+
+	/* all options in one string and userspace mount options from utab,
+	 * like the mountinfo parser */
+	fs->optstr = mnt_fs_strdup_options(fs);
+	if (!fs->optstr) {
+		rc = -ENOMEM;
+		goto done;
+	}
+	rc = mnt_table_add_fs(tb, fs);
+	if (!rc)
+		rc = mnt_table_merge_utab(tb, cxt->utab);
+	if (!rc)
+		rc = apply_umount_fs(cxt, fs);
+done:
+	mnt_unref_table(tb);
+	mnt_unref_fs(fs);
+	return rc;
+}
+
 /* returns: 1 not found; <0 on error; 1 success */
 static int lookup_umount_fs_by_mountinfo(struct libmnt_context *cxt, const char *tgt)
 {
@@ -336,20 +419,7 @@ static int lookup_umount_fs_by_mountinfo(struct libmnt_context *cxt, const char 
 	if (rc != 0)
 		return rc;
 
-	/* apply result */
-	if (fs != cxt->fs) {
-		mnt_fs_set_source(cxt->fs, NULL);
-		mnt_fs_set_target(cxt->fs, NULL);
-
-		if (!mnt_copy_fs(cxt->fs, fs)) {
-			DBG_OBJ(CXT, cxt, ul_debug("  failed to copy FS"));
-			return -errno;
-		}
-		DBG_OBJ(CXT, cxt, ul_debug("  mountinfo applied"));
-	}
-
-	cxt->flags |= MNT_FL_TAB_APPLIED;
-	return 0;
+	return apply_umount_fs(cxt, fs);
 }
 
 /*
@@ -377,6 +447,11 @@ static int lookup_umount_fs(struct libmnt_context *cxt)
 
 	/* try get fs type by statfs() */
 	rc = lookup_umount_fs_by_statfs(cxt, tgt);
+	if (rc <= 0)
+		goto done;
+
+	/* get complete fs by the unique mount ID from the kernel */
+	rc = lookup_umount_fs_by_statmount(cxt, tgt);
 	if (rc <= 0)
 		goto done;
 
