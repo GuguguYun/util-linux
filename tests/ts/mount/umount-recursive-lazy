@@ -28,6 +28,11 @@ trap 'rm -rf "$WORKDIR"' EXIT
 # In the "propagation" tree, B over-mounts its peer A, so X mounted on B is
 # propagated to A as X'. B is umounted before the other children of A, and
 # umount of X (child of B) umounts X' (child of A) by propagation.
+#
+# In the "overmount" tree, C is a peer of A (without Y), and X over-mounts A,
+# propagated to C as X'. C is umounted first, and umount of X' umounts X by
+# propagation. The overmount X is gone then, and like before, umount looks
+# up its mountpoint and umounts A (with Y, --lazy) uncovered there.
 "$TS_CMD_UNSHARE" --mount --propagation private bash -s -- \
 	"$WORKDIR/mnt" "$TS_CMD_MOUNT" "$TS_CMD_UMOUNT" \
 	> "$WORKDIR/out" 2>&1 <<'INNER'
@@ -62,6 +67,18 @@ propagation_tree() {
 	"$mount" -n -t tmpfs X "$mnt/a/x"
 }
 
+overmount_tree() {
+	mkdir "$mnt"
+	"$mount" -n -t tmpfs R "$mnt"
+	mkdir "$mnt/a" "$mnt/c"
+	"$mount" -n -t tmpfs A "$mnt/a"
+	mkdir "$mnt/a/y"
+	"$mount" -n -t tmpfs Y "$mnt/a/y"
+	"$mount" -n --make-shared "$mnt/a"
+	"$mount" -n --bind "$mnt/a" "$mnt/c"
+	"$mount" -n -t tmpfs X "$mnt/a"
+}
+
 check() {
 	echo "== $*"
 	"$1"
@@ -77,6 +94,7 @@ check order_tree --force
 check propagation_tree
 check propagation_tree --lazy
 check propagation_tree --no-canonicalize
+check overmount_tree --lazy
 INNER
 rc=$?
 

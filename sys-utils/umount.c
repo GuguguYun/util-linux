@@ -319,26 +319,23 @@ static int avoid_target_path(struct libmnt_context *cxt)
 #ifdef HAVE_STATMOUNT_API
 /*
  * Returns 1 if the mount node with the unique ID of @fs is still mounted on
- * the target of @fs, 0 if the node does not exist, and <0 if unknown (no
- * unique ID, statmount() not supported, the node has been moved, ...).
+ * the target of @fs, otherwise 0 (no unique ID, statmount() not supported,
+ * the node does not exist or has been moved, ...).
  */
 static int is_mounted_by_id(struct libmnt_fs *fs)
 {
 	struct ul_statmount *sm = NULL;
 	size_t smsz = 0;
 	uint64_t uniq_id = mnt_fs_get_uniq_id(fs);
-	int rc;
+	int rc = 0;
 
 	if (!uniq_id)
-		return -EINVAL;
+		return 0;
 
-	if (ul_statmount(uniq_id, 0, STATMOUNT_MNT_POINT, &sm, &smsz, 0) != 0)
-		rc = errno == ENOENT ? 0 : -1;
-	else if ((sm->mask & STATMOUNT_MNT_POINT)
-		 && mnt_fs_streq_target(fs, sm->str + sm->mnt_point))
+	if (ul_statmount(uniq_id, 0, STATMOUNT_MNT_POINT, &sm, &smsz, 0) == 0
+	    && (sm->mask & STATMOUNT_MNT_POINT)
+	    && mnt_fs_streq_target(fs, sm->str + sm->mnt_point))
 		rc = 1;
-	else
-		rc = -1;
 
 	free(sm);
 	return rc;
@@ -346,7 +343,7 @@ static int is_mounted_by_id(struct libmnt_fs *fs)
 #else
 static int is_mounted_by_id(struct libmnt_fs *fs __attribute__((__unused__)))
 {
-	return -ENOSYS;
+	return 0;
 }
 #endif /* HAVE_STATMOUNT_API */
 
@@ -368,13 +365,11 @@ static int umount_one_if_mounted(struct libmnt_context *cxt, struct libmnt_fs *f
 			return umount_one(cxt, spec);
 	} else {
 		/* Don't touch the path, ask the kernel by the unique ID (see
-		 * set_uniq_ids()) if the node is still mounted. */
-		switch (is_mounted_by_id(fs)) {
-		case 0:
-			return MNT_EX_SUCCESS;		/* already unmounted */
-		case 1:
+		 * set_uniq_ids()) if the node is still mounted. If not (e.g.
+		 * umounted by propagation), look up the mountpoint in mountinfo
+		 * like before, the node may have uncovered another one. */
+		if (is_mounted_by_id(fs))
 			return umount_one_id(cxt, spec, mnt_fs_get_uniq_id(fs));
-		}
 	}
 
 	rc = mnt_context_find_umount_fs(cxt, spec, &cur);
@@ -574,11 +569,6 @@ static int umount_do_recurse(struct libmnt_context *cxt,
 		}
 	}
 	if (over) {
-		/* An overmount umounted by propagation in the meantime uncovers
-		 * @fs, and the mountinfo lookup in umount_one_if_mounted()
-		 * finds and umounts @fs on the mountpoint then. Keep this for
-		 * --lazy too, don't use the unique ID for overmounts. */
-		mnt_fs_set_uniq_id(over, 0);
 		rc = umount_do_recurse(cxt, idx, over);
 		if (rc != MNT_EX_SUCCESS)
 			return rc;
