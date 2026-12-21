@@ -35,6 +35,7 @@
 #include "closestream.h"
 #include "pathnames.h"
 #include "canonicalize.h"
+#include "mountutils.h"
 
 #define XALLOC_EXIT_CODE MNT_EX_SYSERR
 #include "xalloc.h"
@@ -242,7 +243,11 @@ static int umount_all(struct libmnt_context *cxt)
 	return rc;
 }
 
-static int umount_one(struct libmnt_context *cxt, const char *spec)
+/*
+ * umounts @spec, @uniq_id is the unique mount ID of @spec or zero if unknown
+ */
+static int umount_one_id(struct libmnt_context *cxt, const char *spec,
+			 uint64_t uniq_id)
 {
 	int rc;
 
@@ -251,6 +256,11 @@ static int umount_one(struct libmnt_context *cxt, const char *spec)
 
 	if (mnt_context_set_target(cxt, spec))
 		err(MNT_EX_SYSERR, _("failed to set umount target"));
+
+	/* libmount asks the kernel about the mount node by the ID rather than
+	 * read mountinfo */
+	if (uniq_id)
+		mnt_fs_set_uniq_id(mnt_context_get_fs(cxt), uniq_id);
 
 	rc = mnt_context_umount(cxt);
 
@@ -273,6 +283,11 @@ static int umount_one(struct libmnt_context *cxt, const char *spec)
 	return rc;
 }
 
+static int umount_one(struct libmnt_context *cxt, const char *spec)
+{
+	return umount_one_id(cxt, spec, 0);
+}
+
 static struct libmnt_table *new_mountinfo(struct libmnt_context *cxt)
 {
 	struct libmnt_table *tb;
@@ -293,6 +308,49 @@ static struct libmnt_table *new_mountinfo(struct libmnt_context *cxt)
 	return tb;
 }
 
+/* don't touch the path for --lazy, --force and --no-canonicalize, it's
+ * probably unreachable */
+static int avoid_target_path(struct libmnt_context *cxt)
+{
+	return mnt_context_is_lazy(cxt) || mnt_context_is_force(cxt)
+	       || mnt_context_is_nocanonicalize(cxt);
+}
+
+#ifdef HAVE_STATMOUNT_API
+/*
+ * Returns 1 if the mount node with the unique ID of @fs still exists, 0 if
+ * not, and <0 if unknown (no unique ID, statmount() not supported, ...).
+ */
+static int is_mounted_by_id(struct libmnt_fs *fs)
+{
+	struct libmnt_fs *node;
+	uint64_t uniq_id = mnt_fs_get_uniq_id(fs);
+	int rc;
+
+	if (!uniq_id)
+		return -EINVAL;
+
+	node = mnt_new_fs();
+	if (!node)
+		return -ENOMEM;
+	mnt_fs_set_uniq_id(node, uniq_id);
+
+	errno = 0;
+	if (mnt_fs_fetch_statmount(node, STATMOUNT_MNT_BASIC) == 0)
+		rc = 1;
+	else
+		rc = errno == ENOENT ? 0 : -1;
+
+	mnt_unref_fs(node);
+	return rc;
+}
+#else
+static int is_mounted_by_id(struct libmnt_fs *fs __attribute__((__unused__)))
+{
+	return -ENOSYS;
+}
+#endif /* HAVE_STATMOUNT_API */
+
 /*
  * like umount_one() but does not return error if @fs is not mounted
  */
@@ -302,15 +360,23 @@ static int umount_one_if_mounted(struct libmnt_context *cxt, struct libmnt_fs *f
 	struct libmnt_fs *cur;
 	int rc, id;
 
-	/* The top mount on the mountpoint still has the ID of @fs, so the
-	 * lookup in mountinfo (expensive with many mounts) would find the
-	 * same target. Don't touch the path for --lazy, --force and
-	 * --no-canonicalize, it's probably unreachable. */
-	if (!mnt_context_is_lazy(cxt) && !mnt_context_is_force(cxt)
-	    && !mnt_context_is_nocanonicalize(cxt)
-	    && mnt_id_from_path(spec, NULL, &id) == 0
-	    && id == mnt_fs_get_id(fs))
-		return umount_one(cxt, spec);
+	if (!avoid_target_path(cxt)) {
+		/* The top mount on the mountpoint still has the ID of @fs, so
+		 * the lookup in mountinfo (expensive with many mounts) would
+		 * find the same target. */
+		if (mnt_id_from_path(spec, NULL, &id) == 0
+		    && id == mnt_fs_get_id(fs))
+			return umount_one(cxt, spec);
+	} else {
+		/* Don't touch the path, ask the kernel by the unique ID (see
+		 * set_uniq_ids()) if the node is still mounted. */
+		switch (is_mounted_by_id(fs)) {
+		case 0:
+			return MNT_EX_SUCCESS;		/* already unmounted */
+		case 1:
+			return umount_one_id(cxt, spec, mnt_fs_get_uniq_id(fs));
+		}
+	}
 
 	rc = mnt_context_find_umount_fs(cxt, spec, &cur);
 	if (rc == 1) {
@@ -405,6 +471,80 @@ static size_t tree_index_lower_bound(struct tree_index *idx, int parent_id)
 	return lo;
 }
 
+#ifdef HAVE_STATMOUNT_API
+/* returns the first entry with @parent_id and @id in the tree index or NULL */
+static struct tree_entry *tree_index_find(struct tree_index *idx,
+					  int parent_id, int id)
+{
+	size_t lo = tree_index_lower_bound(idx, parent_id), hi = idx->nents;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		struct tree_entry *e = &idx->ents[mid];
+
+		if (e->parent_id == parent_id && e->id < id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo < idx->nents && idx->ents[lo].parent_id == parent_id
+	    && idx->ents[lo].id == id)
+		return &idx->ents[lo];
+	return NULL;
+}
+
+/*
+ * mountinfo has only the old mount IDs, which are reused. Get the unique
+ * (64-bit) IDs of the mount nodes from the kernel by listmount() and
+ * statmount(), and set them to the filesystems in the tree index. With the
+ * unique ID, umount_one_if_mounted() does not have to read mountinfo for
+ * every target when it does not touch the path. Filesystems without the
+ * unique ID (old kernel, the node is not found) use mountinfo as before.
+ */
+static void set_uniq_ids(struct tree_index *idx)
+{
+	struct libmnt_table *tb;
+	struct libmnt_iter *itr;
+	struct libmnt_fs *fs;
+
+	if (!idx->nents)
+		return;
+
+	tb = mnt_new_table();
+	if (!tb)
+		err(MNT_EX_SYSERR, _("libmount table allocation failed"));
+	mnt_table_disable_useropts(tb, 1);
+
+	if (mnt_table_fetch_listmount(tb) != 0)
+		goto done;		/* not supported */
+
+	itr = mnt_new_iter(MNT_ITER_FORWARD);
+	if (!itr)
+		err(MNT_EX_SYSERR, _("libmount iterator allocation failed"));
+
+	while (mnt_table_next_fs(tb, itr, &fs) == 0) {
+		struct tree_entry *e;
+
+		if (mnt_fs_fetch_statmount(fs,
+				STATMOUNT_MNT_BASIC | STATMOUNT_MNT_POINT) != 0)
+			continue;
+
+		/* the old ID could have been reused since mountinfo was read */
+		e = tree_index_find(idx, mnt_fs_get_parent_id(fs),
+					 mnt_fs_get_id(fs));
+		if (e && mnt_fs_streq_target(e->fs, mnt_fs_get_target(fs)))
+			mnt_fs_set_uniq_id(e->fs, mnt_fs_get_uniq_id(fs));
+	}
+	mnt_free_iter(itr);
+done:
+	mnt_unref_table(tb);
+}
+#else
+static void set_uniq_ids(struct tree_index *idx __attribute__((__unused__)))
+{
+}
+#endif /* HAVE_STATMOUNT_API */
+
 static int umount_do_recurse(struct libmnt_context *cxt,
 		struct tree_index *idx, struct libmnt_fs *fs)
 {
@@ -486,6 +626,8 @@ static int umount_recursive(struct libmnt_context *cxt, const char *spec)
 		goto done;
 	}
 	build_tree_index(tb, &idx);
+	if (avoid_target_path(cxt))
+		set_uniq_ids(&idx);
 
 	/* it's always real mountpoint, don't assume that the target maybe a device */
 	mnt_context_disable_swapmatch(cxt, 1);
@@ -589,8 +731,11 @@ static int umount_alltargets(struct libmnt_context *cxt, const char *spec, int r
 		rc = MNT_EX_SOFTWARE;
 		goto done;
 	}
-	if (rec)
+	if (rec) {
 		build_tree_index(tb, &idx);
+		if (avoid_target_path(cxt))
+			set_uniq_ids(&idx);
+	}
 
 	/* Note that @fs is from mount context and the context will be reset
 	 * after each umount() call */
