@@ -325,46 +325,138 @@ static int umount_one_if_mounted(struct libmnt_context *cxt, struct libmnt_fs *f
 	return rc;
 }
 
-static int umount_do_recurse(struct libmnt_context *cxt,
-		struct libmnt_table *tb, struct libmnt_fs *fs)
-{
-	struct libmnt_fs *child, *over = NULL;
-	struct libmnt_iter *itr = mnt_new_iter(MNT_ITER_BACKWARD);
-	int rc;
+/* entry of the tree index, see build_tree_index() */
+struct tree_entry {
+	struct libmnt_fs *fs;
+	int parent_id;
+	int id;
+	size_t pos;		/* position in the mount table */
+};
 
+struct tree_index {
+	struct tree_entry *ents;
+	size_t nents;
+};
+
+static int tree_entry_cmp(const void *a, const void *b)
+{
+	const struct tree_entry *x = a, *y = b;
+
+	if (x->parent_id != y->parent_id)
+		return x->parent_id < y->parent_id ? -1 : 1;
+	if (x->id != y->id)
+		return x->id < y->id ? -1 : 1;
+	return x->pos < y->pos ? -1 : x->pos > y->pos;
+}
+
+/*
+ * Builds an index of all filesystems in @tb sorted by (parent ID, ID, table
+ * position), so umount_do_recurse() does not have to rescan the table for the
+ * overmount and the children of every filesystem. The index points to the
+ * filesystems in @tb.
+ *
+ * Like mnt_table_next_child_fs(), the tree is available only for mountinfo
+ * (the first entry is a kernel mount with a root), otherwise the index stays
+ * empty and umount_do_recurse() fails.
+ */
+static void build_tree_index(struct libmnt_table *tb, struct tree_index *idx)
+{
+	struct libmnt_iter *itr;
+	struct libmnt_fs *fs = NULL;
+	size_t n = 0;
+
+	if (mnt_table_first_fs(tb, &fs) != 0
+	    || !mnt_fs_is_kernel(fs) || !mnt_fs_get_root(fs))
+		return;
+
+	itr = mnt_new_iter(MNT_ITER_FORWARD);
 	if (!itr)
 		err(MNT_EX_SYSERR, _("libmount iterator allocation failed"));
+	fs = NULL;
 
-	/* first try overmount */
-	if (mnt_table_over_fs(tb, fs, &over) == 0 && over) {
-		rc = umount_do_recurse(cxt, tb, over);
-		if (rc != MNT_EX_SUCCESS)
-			goto done;
+	idx->ents = xcalloc(mnt_table_get_nents(tb) + 1, sizeof(*idx->ents));
+	while (mnt_table_next_fs(tb, itr, &fs) == 0) {
+		struct tree_entry *e = &idx->ents[n];
+
+		e->fs = fs;
+		e->parent_id = mnt_fs_get_parent_id(fs);
+		e->id = mnt_fs_get_id(fs);
+		e->pos = n++;
+	}
+	mnt_free_iter(itr);
+
+	idx->nents = n;
+	qsort(idx->ents, n, sizeof(*idx->ents), tree_entry_cmp);
+}
+
+/* returns position of the first entry with @parent_id in the tree index */
+static size_t tree_index_lower_bound(struct tree_index *idx, int parent_id)
+{
+	size_t lo = 0, hi = idx->nents;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+
+		if (idx->ents[mid].parent_id < parent_id)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+
+static int umount_do_recurse(struct libmnt_context *cxt,
+		struct tree_index *idx, struct libmnt_fs *fs)
+{
+	struct libmnt_fs *over = NULL;
+	const char *tgt = mnt_fs_get_target(fs);
+	int id = mnt_fs_get_id(fs);
+	size_t i, start, end, over_pos = 0;
+	int rc;
+
+	if (!idx->ents) {
+		warnx(_("failed to get child fs of %s"), tgt);
+		return MNT_EX_SOFTWARE;
 	}
 
-	/* umount all children */
-	for (;;) {
-		rc = mnt_table_next_child_fs(tb, itr, fs, &child);
-		if (rc < 0) {
-			warnx(_("failed to get child fs of %s"),
-					mnt_fs_get_target(fs));
-			rc = MNT_EX_SOFTWARE;
-			goto done;
-		} else if (rc == 1)
-			break;		/* no more children */
+	start = tree_index_lower_bound(idx, id);
+	for (end = start; end < idx->nents && idx->ents[end].parent_id == id; end++)
+		;
 
-		if (over && child == over)
+	/* first try overmount, the first one in the table like
+	 * mnt_table_over_fs(), but never @fs itself (a self-parent) */
+	for (i = start; i < end; i++) {
+		struct tree_entry *e = &idx->ents[i];
+
+		if (e->id != id && (!over || e->pos < over_pos)
+		    && mnt_fs_streq_target(e->fs, tgt) == 1) {
+			over = e->fs;
+			over_pos = e->pos;
+		}
+	}
+	if (over) {
+		rc = umount_do_recurse(cxt, idx, over);
+		if (rc != MNT_EX_SUCCESS)
+			return rc;
+	}
+
+	/* umount all children, the highest ID first like
+	 * mnt_table_next_child_fs() with MNT_ITER_BACKWARD */
+	for (i = end; i > start; i--) {
+		struct tree_entry *e = &idx->ents[i - 1];
+
+		/* ignore a self-parent and entries with an already used ID */
+		if (e->id == id || (i < end && e->id == idx->ents[i].id))
+			continue;
+		if (e->fs == over)
 			continue;
 
-		rc = umount_do_recurse(cxt, tb, child);
+		rc = umount_do_recurse(cxt, idx, e->fs);
 		if (rc != MNT_EX_SUCCESS)
-			goto done;
+			return rc;
 	}
 
-	rc = umount_one_if_mounted(cxt, fs);
-done:
-	mnt_free_iter(itr);
-	return rc;
+	return umount_one_if_mounted(cxt, fs);
 }
 
 static int umount_recursive(struct libmnt_context *cxt, const char *spec)
@@ -374,6 +466,7 @@ static int umount_recursive(struct libmnt_context *cxt, const char *spec)
 	struct libmnt_iter *itr;
 	struct libmnt_cache *cache;
 	struct libmnt_ns *ns_old;
+	struct tree_index idx = { 0 };
 	const char *dir = NULL;
 	char *dirbuf = NULL;
 	int rc = MNT_EX_SUCCESS, found = 0, parent_id;
@@ -392,13 +485,14 @@ static int umount_recursive(struct libmnt_context *cxt, const char *spec)
 		rc = MNT_EX_SOFTWARE;
 		goto done;
 	}
+	build_tree_index(tb, &idx);
 
 	/* it's always real mountpoint, don't assume that the target maybe a device */
 	mnt_context_disable_swapmatch(cxt, 1);
 
 	fs = mnt_table_find_target(tb, spec, MNT_ITER_FORWARD);
 	if (fs) {
-		rc = umount_do_recurse(cxt, tb, fs);
+		rc = umount_do_recurse(cxt, &idx, fs);
 		goto done;
 	}
 
@@ -435,7 +529,7 @@ static int umount_recursive(struct libmnt_context *cxt, const char *spec)
 			continue;
 
 		found = 1;
-		xrc = umount_do_recurse(cxt, tb, fs);
+		xrc = umount_do_recurse(cxt, &idx, fs);
 		if (xrc != MNT_EX_SUCCESS && rc == MNT_EX_SUCCESS)
 			rc = xrc;	/* continue with the other subtrees */
 	}
@@ -444,6 +538,7 @@ static int umount_recursive(struct libmnt_context *cxt, const char *spec)
 	if (!found)
 		rc = mk_notmounted_exit_code(spec);
 done:
+	free(idx.ents);
 	free(dirbuf);
 	mnt_unref_table(tb);
 	if (!mnt_context_switch_ns(cxt, ns_old))
@@ -458,6 +553,7 @@ static int umount_alltargets(struct libmnt_context *cxt, const char *spec, int r
 	struct libmnt_table *tb = NULL;
 	struct libmnt_iter *itr = NULL;
 	struct libmnt_ns *ns_old;
+	struct tree_index idx = { 0 };
 	dev_t devno = 0;
 	int rc;
 
@@ -493,6 +589,8 @@ static int umount_alltargets(struct libmnt_context *cxt, const char *spec, int r
 		rc = MNT_EX_SOFTWARE;
 		goto done;
 	}
+	if (rec)
+		build_tree_index(tb, &idx);
 
 	/* Note that @fs is from mount context and the context will be reset
 	 * after each umount() call */
@@ -506,7 +604,7 @@ static int umount_alltargets(struct libmnt_context *cxt, const char *spec, int r
 			continue;
 		mnt_context_disable_swapmatch(cxt, 1);
 		if (rec)
-			rc = umount_do_recurse(cxt, tb, fs);
+			rc = umount_do_recurse(cxt, &idx, fs);
 		else
 			rc = umount_one_if_mounted(cxt, fs);
 
@@ -515,6 +613,7 @@ static int umount_alltargets(struct libmnt_context *cxt, const char *spec, int r
 	}
 
 done:
+	free(idx.ents);
 	mnt_free_iter(itr);
 	mnt_unref_table(tb);
 	if (!mnt_context_switch_ns(cxt, ns_old))
