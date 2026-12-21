@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+TS_TOPDIR="${0%/*}/../.."
+TS_DESC="umount-recursive-order"
+
+. "$TS_TOPDIR"/functions.sh
+ts_init "$*"
+
+ts_skip_nonroot
+ts_skip_docker
+ts_check_test_command "$TS_CMD_UNSHARE"
+ts_check_test_command "$TS_CMD_MOUNT"
+ts_check_test_command "$TS_CMD_UMOUNT"
+
+"$TS_CMD_UNSHARE" --mount --propagation private true &> /dev/null || \
+	ts_skip "cannot create mount namespaces"
+
+WORKDIR=$(mktemp -d "$TS_OUTDIR/${TS_TESTNAME}.XXXXXX") || ts_die "cannot create test directory"
+WORKDIR=$(readlink -f "$WORKDIR")
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# Every mount has at most one child besides its overmount, so the order does
+# not depend on the mount IDs. The overmount is umounted first, then the other
+# children, then the mount itself. umount(2) of a path always umounts the top
+# mount, so the sequence of paths is enough to check the order. The namespace
+# is private, and all mounts disappear when it exits.
+"$TS_CMD_UNSHARE" --mount --propagation private bash -s -- \
+	"$WORKDIR/mnt" "$TS_CMD_MOUNT" "$TS_CMD_UMOUNT" \
+	> "$WORKDIR/out" 2>&1 <<'INNER'
+set -e
+mnt=$1
+mount=$2
+umount=$3
+
+mkdir "$mnt"
+"$mount" -n -t tmpfs R "$mnt"
+mkdir "$mnt/a"
+"$mount" -n -t tmpfs a "$mnt/a"
+mkdir "$mnt/a/x"
+"$mount" -n -t tmpfs x "$mnt/a/x"
+# a2 over-mounts a
+"$mount" -n -t tmpfs a2 "$mnt/a"
+mkdir "$mnt/a/y"
+"$mount" -n -t tmpfs y "$mnt/a/y"
+# R2 over-mounts R
+"$mount" -n -t tmpfs R2 "$mnt"
+mkdir "$mnt/b"
+"$mount" -n -t tmpfs b "$mnt/b"
+
+"$umount" --recursive --verbose "$mnt"
+awk -v m="$mnt" '$5 == m || index($5, m "/") == 1 { print "still mounted: " $5 }' \
+	/proc/self/mountinfo
+INNER
+rc=$?
+
+# the source is printed only if umount reads mountinfo
+sed -e "s|$WORKDIR/mnt|MNT|g" -e 's| (.*) unmounted$| unmounted|' \
+	"$WORKDIR/out" >> "$TS_OUTPUT"
+[ $rc -eq 0 ] || ts_die "umount --recursive failed"
+
+ts_finalize

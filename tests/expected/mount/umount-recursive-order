@@ -1,0 +1,7 @@
+umount: MNT/b unmounted
+umount: MNT unmounted
+umount: MNT/a/y unmounted
+umount: MNT/a unmounted
+umount: MNT/a/x unmounted
+umount: MNT/a unmounted
+umount: MNT unmounted
