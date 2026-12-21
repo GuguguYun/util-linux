@@ -64,8 +64,9 @@ propagation_tree() {
 
 check() {
 	echo "== $*"
-	$1
-	"$umount" --recursive --verbose $2 "$mnt"
+	"$1"
+	shift
+	"$umount" --recursive --verbose "$@" "$mnt"
 	awk -v m="$mnt" '$5 == m || index($5, m "/") == 1 { print "still mounted: " $5 }' \
 		/proc/self/mountinfo
 	rmdir "$mnt"
@@ -79,7 +80,8 @@ check propagation_tree --no-canonicalize
 INNER
 rc=$?
 
-# the source is printed only if umount reads mountinfo
+# the source is printed only if umount looks up the mount (mountinfo or
+# statmount), not if it checks the mount ID of the target path
 sed -e "s|$WORKDIR/mnt|MNT|g" -e 's| (.*) unmounted$| unmounted|' \
 	"$WORKDIR/out" >> "$TS_OUTPUT"
 [ $rc -eq 0 ] || ts_die "umount --recursive failed"

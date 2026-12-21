@@ -374,16 +374,27 @@ static int lookup_umount_fs_by_statmount(struct libmnt_context *cxt, const char 
 	mnt_fs_set_uniq_id(fs, uniq_id);
 
 	/* The node has to be still mounted on @tgt. Older kernels don't
-	 * return the source and the FS subtype, use mountinfo then. */
+	 * return the source and the FS subtype, and the mountinfo parser
+	 * converts /dev/root to the real device, use mountinfo then. */
 	if (mnt_fs_fetch_statmount(fs, 0) != 0
 	    || !fs->source || !fs->fstype
+	    || strcmp(fs->source, "/dev/root") == 0
 	    || !mnt_fs_streq_target(fs, tgt))
 		goto done;
+	mnt_fs_mark_attached(fs);
 
 	/* merge userspace mount options from utab like the mountinfo parser */
 	rc = mnt_table_add_fs(tb, fs);
 	if (!rc)
 		rc = mnt_table_merge_utab(tb, cxt->utab);
+
+	/* all options in one string, the context FS follows its optlist and
+	 * does not merge the VFS, FS and userspace options itself */
+	if (!rc && !fs->optstr) {
+		fs->optstr = mnt_fs_strdup_options(fs);
+		if (!fs->optstr)
+			rc = -ENOMEM;
+	}
 	if (!rc)
 		rc = apply_umount_fs(cxt, fs);
 done:

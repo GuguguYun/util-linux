@@ -318,30 +318,29 @@ static int avoid_target_path(struct libmnt_context *cxt)
 
 #ifdef HAVE_STATMOUNT_API
 /*
- * Returns 1 if the mount node with the unique ID of @fs still exists, 0 if
- * not, and <0 if unknown (no unique ID, statmount() not supported, ...).
+ * Returns 1 if the mount node with the unique ID of @fs is still mounted on
+ * the target of @fs, 0 if the node does not exist, and <0 if unknown (no
+ * unique ID, statmount() not supported, the node has been moved, ...).
  */
 static int is_mounted_by_id(struct libmnt_fs *fs)
 {
-	struct libmnt_fs *node;
+	struct ul_statmount *sm = NULL;
+	size_t smsz = 0;
 	uint64_t uniq_id = mnt_fs_get_uniq_id(fs);
 	int rc;
 
 	if (!uniq_id)
 		return -EINVAL;
 
-	node = mnt_new_fs();
-	if (!node)
-		return -ENOMEM;
-	mnt_fs_set_uniq_id(node, uniq_id);
-
-	errno = 0;
-	if (mnt_fs_fetch_statmount(node, STATMOUNT_MNT_BASIC) == 0)
+	if (ul_statmount(uniq_id, 0, STATMOUNT_MNT_POINT, &sm, &smsz, 0) != 0)
+		rc = errno == ENOENT ? 0 : -1;
+	else if ((sm->mask & STATMOUNT_MNT_POINT)
+		 && mnt_fs_streq_target(fs, sm->str + sm->mnt_point))
 		rc = 1;
 	else
-		rc = errno == ENOENT ? 0 : -1;
+		rc = -1;
 
-	mnt_unref_fs(node);
+	free(sm);
 	return rc;
 }
 #else
