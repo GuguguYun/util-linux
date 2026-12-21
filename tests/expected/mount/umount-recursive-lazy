@@ -32,5 +32,6 @@ umount: MNT unmounted
 == overmount_tree --lazy
 umount: MNT/c unmounted
 umount: MNT/c unmounted
+umount: MNT unmounted
 umount: MNT/a unmounted
 umount: MNT unmounted

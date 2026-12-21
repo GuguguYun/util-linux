@@ -385,18 +385,16 @@ static int lookup_umount_fs_by_statmount(struct libmnt_context *cxt, const char 
 		goto done;
 	mnt_fs_mark_attached(fs);
 
-	/* merge userspace mount options from utab like the mountinfo parser */
+	/* all options in one string and userspace mount options from utab,
+	 * like the mountinfo parser */
+	fs->optstr = mnt_fs_strdup_options(fs);
+	if (!fs->optstr) {
+		rc = -ENOMEM;
+		goto done;
+	}
 	rc = mnt_table_add_fs(tb, fs);
 	if (!rc)
 		rc = mnt_table_merge_utab(tb, cxt->utab);
-
-	/* all options in one string, the context FS follows its optlist and
-	 * does not merge the VFS, FS and userspace options itself */
-	if (!rc && !fs->optstr) {
-		fs->optstr = mnt_fs_strdup_options(fs);
-		if (!fs->optstr)
-			rc = -ENOMEM;
-	}
 	if (!rc)
 		rc = apply_umount_fs(cxt, fs);
 done:
