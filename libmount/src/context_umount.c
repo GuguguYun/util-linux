@@ -357,6 +357,8 @@ static int lookup_umount_fs_by_statmount(struct libmnt_context *cxt, const char 
 	 */
 	uniq_id = cxt->fs->uniq_id;
 	if (!uniq_id
+	    || cxt->noautofs		/* filters mountinfo */
+	    || cxt->vfs			/* mountinfo is not read from kernel */
 	    || mnt_context_is_restricted(cxt)
 	    || mnt_context_within_helper(cxt)
 	    || mnt_context_is_loopdel(cxt)

@@ -574,6 +574,11 @@ static int umount_do_recurse(struct libmnt_context *cxt,
 		}
 	}
 	if (over) {
+		/* An overmount umounted by propagation in the meantime uncovers
+		 * @fs, and the mountinfo lookup in umount_one_if_mounted()
+XX
+		 * don't use the unique ID for overmounts. */
+		mnt_fs_set_uniq_id(over, 0);
 		rc = umount_do_recurse(cxt, idx, over);
 		if (rc != MNT_EX_SUCCESS)
 			return rc;
