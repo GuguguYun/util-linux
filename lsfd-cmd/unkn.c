@@ -1334,14 +1334,17 @@ static const struct {
 	{ "iter", 4 },			/* BPF_LINK_TYPE_ITER */
 	{ "netns", 5 },			/* BPF_LINK_TYPE_NETNS */
 	{ "xdp", 6 },			/* BPF_LINK_TYPE_XDP */
-	{ "perf_event", 7 },		/* BPF_LINK_TYPE_PERF_EVENT */
+	{ "perf", 7 },			/* BPF_LINK_TYPE_PERF_EVENT */
 	{ "kprobe_multi", 8 },		/* BPF_LINK_TYPE_KPROBE_MULTI */
+	{ "kretprobe_multi", 8 },	/* BPF_LINK_TYPE_KPROBE_MULTI */
 	{ "struct_ops", 9 },		/* BPF_LINK_TYPE_STRUCT_OPS */
 	{ "netfilter", 10 },		/* BPF_LINK_TYPE_NETFILTER */
 	{ "tcx", 11 },			/* BPF_LINK_TYPE_TCX */
 	{ "uprobe_multi", 12 },		/* BPF_LINK_TYPE_UPROBE_MULTI */
+	{ "uretprobe_multi", 12 },	/* BPF_LINK_TYPE_UPROBE_MULTI */
 	{ "netkit", 13 },		/* BPF_LINK_TYPE_NETKIT */
 	{ "sockmap", 14 },		/* BPF_LINK_TYPE_SOCKMAP */
+	{ "tracing_multi", 15 },	/* BPF_LINK_TYPE_TRACING_MULTI */
 };
 
 struct anon_bpf_link_data {
